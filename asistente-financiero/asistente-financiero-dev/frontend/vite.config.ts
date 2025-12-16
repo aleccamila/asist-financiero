@@ -56,5 +56,13 @@
     server: {
       port: 3000,
       open: true,
+      allowedHosts: ["geek-changes-organ-workflow.trycloudflare.com"],
+      proxy: {
+      "/api": {
+        target: "http://api:8000", // nombre del servicio en docker
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api/, ""),
+      },
+    },
     },
   });

@@ -1,22 +1,24 @@
-from fastapi import FastAPI
+import re
+import os
+import httpx
+import chromadb
+import shutil
+
+from typing import Any, Dict, Optional
+from fastapi import FastAPI, Depends, HTTPException, Query, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import httpx
-import os
-# Cliente persistente (API nueva de Chroma)
-import chromadb
 from chromadb.utils import embedding_functions
+from sqlalchemy.orm import Session
+from sqlalchemy import desc
+from contextlib import asynccontextmanager
 
-# 🔑 NUEVA IMPORTACIÓN: Router de Análisis/Cálculos
+from app.models import ProjectionScenario, FixedExpense, UserProfile, FixedExpenseCategory, create_tables, get_db 
+from app.schemas import AnalysisRequest, AnalysisResponse, AnalysisTotals, SavingsGoalEvaluation, Prompt
+from app.prompt_llm import build_prompt, normalize_output, recuperar_contexto
+from app.scenarios import generar_escenario_base, generar_escenario_optimista, generar_escenario_pesimista, normalize_scenario, extract_monthly_goal
+from app.user import get_or_create_user_profile_by_rut, sync_fixed_expenses_from_payload
 
-
-from app.models import WizardData
-#from app.scenarios import *
-#from app.evaluar import *
-
-# ======================
-# CONFIGURACIÓN GENERAL
-# ======================
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://llm:11434")
 BASE_DIR = os.path.dirname(__file__)
@@ -34,7 +36,11 @@ collection = chroma_client.get_or_create_collection(
     embedding_function=embedder,
 )
 
-app = FastAPI()
+# Inicialización de FastAPI
+app = FastAPI(
+    title="Asistente Financiero LLM - Backend Inicial",
+    description="API para la recopilación y organización de datos financieros (HU-001)."
+)
 
 # Permitir conexión desde frontend o pruebas locales
 app.add_middleware(
@@ -46,110 +52,50 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ======================
-# SCHEMA DE REQUEST (Solo para el LLM)
-# ======================
-
-class Prompt(BaseModel):
-    question: str
-
-
-# ======================
-# RETRIEVAL (RAG) & PROMPT BUILD
-# (El resto del código se mantiene igual)
-# ======================
-
-def recuperar_contexto(question: str, k: int = 4) -> str:
-    """
-    Recupera los k chunks más similares desde la colección Chroma.
-    """
-    try:
-        result = collection.query(
-            query_texts=[question],
-            n_results=k
-        )
-    except Exception as e:
-        print("❌ Error en consulta Chroma:", e)
-        return ""
-
-    docs = result.get("documents", [[]])[0]
-    metas = result.get("metadatas", [[]])[0]
-
-    contexto = ""
-    for doc, meta in zip(docs, metas):
-        src = meta.get("source", "desconocido")
-        contexto += f"[Fuente: {src}]\n{doc}\n\n"
-
-    return contexto
-
-
-SYSTEM_PROMPT = """
-Eres un asistente financiero educativo especializado en Chile.
-... (resto de las reglas)
-"""
-
-def build_prompt(question: str) -> str:
-    """
-    Construye el prompt completo para el modelo.
-    """
-    contexto = recuperar_contexto(question)
-
-    return f"""{SYSTEM_PROMPT}
-
-### CONTEXTO DE REFERENCIA:
-\"\"\"
-{contexto}
-\"\"\"
-
-### PREGUNTA DEL USUARIO:
-{question}
-
-### INSTRUCCIONES DE RESPUESTA:
-1. Inicia con un diagnóstico breve (2–3 frases).
-2. Entrega recomendaciones numeradas.
-3. Incluye advertencias solo si corresponde.
-4. Mantén la respuesta enfocada en educación financiera chilena.
-"""
-
-
-# ======================
-# ENDPOINT LLM PRINCIPAL
-# ======================
-
 @app.post("/analisis/llm")
 async def analisis_llm(body: Prompt):
     """
     Endpoint que usa RAG + LLM instruct desde Ollama.
     """
-    prompt = build_prompt(body.question)
+    prompt = build_prompt(collection, body.question)
 
     payload = {
         "model": "gemma2:2b-instruct-q4_0",
         "prompt": prompt,
         "stream": False
     }
+    print(payload)
 
     try:
         async with httpx.AsyncClient(timeout=60) as client:
             response = await client.post(f"{OLLAMA_URL}/api/generate", json=payload)
             data = response.json()
             answer = data.get("response", "")
+            answer = normalize_output(answer)
     except Exception as e:
         return {"error": f"Error llamando a Ollama: {str(e)}"}
 
     return {"answer": answer}
 
 
-# ======================
-# REGISTRO DE ROUTERS
-# ======================
+@app.delete("/admin/chromadb/reset")
+def reset_chromadb():
+    chroma_path = CHROMA_PATH
 
-# 🔑 REGISTRO DEL NUEVO ROUTER DE CÁLCULOS
-# Esto mapea la ruta /analisis/diagnostico definida en app/routers/analisis.py
+    try:
+        if os.path.exists(chroma_path):
+            shutil.rmtree(chroma_path)
 
-# ======================
-# HEALTHCHECKS Y DEBUG
-# ======================
+        return {
+            "status": "ok",
+            "message": "ChromaDB eliminado completamente"
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error reseteando ChromaDB: {str(e)}"
+        )
 
 @app.get("/")
 def root():
@@ -157,7 +103,7 @@ def root():
 
 @app.get("/debug/rag")
 def debug_rag(question: str):
-    contexto = recuperar_contexto(question)
+    contexto = recuperar_contexto(collection, question)
     return {"contexto_usado": contexto}
 
 @app.get("/debug/rag/info")
@@ -174,145 +120,16 @@ def debug_rag_info():
         return {"error": str(e), "chroma_path": CHROMA_PATH}
     
 
-class AnalisisRequest(BaseModel):
-    financialKnowledge: str
-    rut: str
-    name: str
-    age: str
-    occupation: str
-
-    monthlyIncome: float
-    additionalIncome: float
-
-    housing: float
-    utilities: float
-    food: float
-    transportation: float
-    insurance: float
-    otherExpenses: float
-
-    hasDebts: bool
-    debtTotalAmount: float
-    debtMonthlyPayment: float
-
-    monthlySavingsGoal: float
-    projectionType: str
-
-
-# ====== GENERADORES DE ESCENARIOS ======
-
-HORIZONTE_MESES = 36
-
-def generar_escenario_base(data: AnalisisRequest):
-    total_income = data.monthlyIncome + data.additionalIncome
-    total_expenses = (
-        data.housing
-        + data.utilities
-        + data.food
-        + data.transportation
-        + data.insurance
-        + data.otherExpenses
-        + (data.debtMonthlyPayment if data.hasDebts else 0)
-    )
-    base_savings = max(0, total_income - total_expenses)
-
-    puntos = []
-    ahorro_acumulado = 0.0
-    deuda_restante = data.debtTotalAmount
-
-    for mes in range(HORIZONTE_MESES + 1):
-        ahorro_acumulado += base_savings
-        if data.hasDebts and deuda_restante > 0:
-            deuda_restante = max(0, deuda_restante - data.debtMonthlyPayment)
-
-        puntos.append(
-            {
-                "month": mes,
-                "ahorro": round(ahorro_acumulado, 2),
-                "deuda": round(deuda_restante if data.hasDebts else 0, 2),
-            }
-        )
-    return puntos
-
-
-def generar_escenario_optimista(data: AnalisisRequest):
-    # mismos factores que tenías en el front
-    income_increase = 0.10
-    expense_reduction = 0.10
-
-    total_income = data.monthlyIncome + data.additionalIncome
-    variable_expenses = data.food + data.transportation + data.otherExpenses
-    fixed_expenses = data.housing + data.utilities + data.insurance + (
-        data.debtMonthlyPayment if data.hasDebts else 0
-    )
-
-    optimistic_income = total_income * (1 + income_increase)
-    optimistic_variable_expenses = variable_expenses * (1 - expense_reduction)
-    optimistic_total_expenses = fixed_expenses + optimistic_variable_expenses
-    optimistic_savings = max(0, optimistic_income - optimistic_total_expenses)
-
-    # pago de deuda 15% mayor
-    optimistic_debt_payment = data.debtMonthlyPayment * 1.15 if data.hasDebts else 0
-
-    puntos = []
-    ahorro_acumulado = 0.0
-    deuda_restante = data.debtTotalAmount
-
-    for mes in range(HORIZONTE_MESES + 1):
-        ahorro_acumulado += optimistic_savings
-        if data.hasDebts and deuda_restante > 0:
-            deuda_restante = max(0, deuda_restante - optimistic_debt_payment)
-
-        puntos.append(
-            {
-                "month": mes,
-                "ahorro": round(ahorro_acumulado, 2),
-                "deuda": round(deuda_restante if data.hasDebts else 0, 2),
-            }
-        )
-    return puntos
-
-
-def generar_escenario_pesimista(data: AnalisisRequest):
-    expense_increase = 0.15
-
-    total_income = data.monthlyIncome + data.additionalIncome
-    total_expenses = (
-        data.housing
-        + data.utilities
-        + data.food
-        + data.transportation
-        + data.insurance
-        + data.otherExpenses
-        + (data.debtMonthlyPayment if data.hasDebts else 0)
-    )
-
-    pessimistic_expenses = total_expenses * (1 + expense_increase)
-    pessimistic_savings = max(0, total_income - pessimistic_expenses)
-
-    puntos = []
-    ahorro_acumulado = 0.0
-    deuda_restante = data.debtTotalAmount
-
-    for mes in range(HORIZONTE_MESES + 1):
-      ahorro_acumulado += pessimistic_savings
-      if data.hasDebts and deuda_restante > 0:
-          deuda_restante = max(0, deuda_restante - data.debtMonthlyPayment)
-
-      puntos.append(
-          {
-              "month": mes,
-              "ahorro": round(max(0, ahorro_acumulado), 2),
-              "deuda": round(deuda_restante if data.hasDebts else 0, 2),
-          }
-      )
-    return puntos
-
-
-# ====== ENDPOINT PRINCIPAL /analisis/diagnostico ======
-
-@app.post("/analisis/diagnostico")
-def analisis_diagnostico(payload: AnalisisRequest):
+@app.post("/analisis/diagnostico", response_model=AnalysisResponse)
+def analysis_diagnostic(
+    payload: AnalysisRequest,
+    db: Session = Depends(get_db),
+):
+    # 1) Obtener o crear el perfil del usuario según rut
+    user_profile = get_or_create_user_profile_by_rut(db=db, payload=payload)
+# 🔹 NUEVO: sincronizar gastos fijos a partir del payload
+    sync_fixed_expenses_from_payload(db=db, user_profile=user_profile, payload=payload)
+    # 2) Cálculos base
     total_income = payload.monthlyIncome + payload.additionalIncome
     total_expenses = (
         payload.housing
@@ -326,39 +143,150 @@ def analisis_diagnostico(payload: AnalisisRequest):
     base_balance = total_income - total_expenses
     base_savings = max(0, base_balance)
 
-    # Evaluación de meta de ahorro
-    if payload.monthlySavingsGoal <= 0:
-        savings_eval = {
-            "status": "sin_meta",
-            "message": "No definiste una meta de ahorro mensual. Te recomendaré una en base a tu capacidad actual.",
-        }
-    elif base_savings >= payload.monthlySavingsGoal:
-        savings_eval = {
-            "status": "cumple",
-            "message": "Con tu situación actual puedes cumplir tu meta de ahorro mensual.",
-        }
-    else:
-        savings_eval = {
-            "status": "no_cumple",
-            "message": "Tu meta de ahorro es mayor a tu capacidad actual. Revisa gastos o ajusta la meta.",
-        }
+    # 3) Gastos fijos registrados en BD
+    fixed_expenses = (
+        db.query(FixedExpense)
+        .filter(FixedExpense.user_profile_id == user_profile.id)
+        .all()
+    )
+    fixed_expenses_total = float(
+        sum(fe.amount for fe in fixed_expenses)
+    ) if fixed_expenses else 0.0
 
-    # 🔹 AQUÍ se generan los escenarios que antes venían vacíos
+    # 4) Evaluación de meta de ahorro (status y mensajes en español para el usuario)
+    if payload.monthlySavingsGoal <= 0:
+        savings_eval = SavingsGoalEvaluation(
+            status="sin_meta",
+            message=(
+                "No definiste una meta de ahorro mensual. "
+                "Te recomendaré una en base a tu capacidad actual."
+            ),
+        )
+    elif base_savings >= payload.monthlySavingsGoal:
+        savings_eval = SavingsGoalEvaluation(
+            status="cumple",
+            message=(
+                "Con tu situación actual puedes cumplir "
+                "tu meta de ahorro mensual."
+            ),
+        )
+    else:
+        savings_eval = SavingsGoalEvaluation(
+            status="no_cumple",
+            message=(
+                "Tu meta de ahorro es mayor a tu capacidad actual. "
+                "Revisa gastos o ajusta la meta."
+            ),
+        )
+
+    # 5) Generar escenarios
     base_scenario = generar_escenario_base(payload)
     optimistic_scenario = generar_escenario_optimista(payload)
     pessimistic_scenario = generar_escenario_pesimista(payload)
 
+    totals = AnalysisTotals(
+        totalIncome=total_income,
+        totalExpenses=total_expenses,
+        baseBalance=base_balance,
+        baseSavings=base_savings,
+        fixedExpensesTotal=fixed_expenses_total,
+    )
+
+    scenarios_dict: Dict[str, Dict[str, Any]] = {
+        "base": base_scenario,
+        "optimistic": optimistic_scenario,
+        "pessimistic": pessimistic_scenario,
+    }
+
+    # 6) Persistir ProjectionScenario
+    projection_record = ProjectionScenario(
+        user_profile_id=user_profile.id,
+        name="Financial diagnostic",
+        description="Scenarios generated from /analisis/diagnostico endpoint",
+        input_payload=payload.model_dump(),
+        output_projection={
+            "totals": totals.model_dump(),
+            "scenarios": scenarios_dict,
+            "savingsGoalEvaluation": savings_eval.model_dump(),
+        },
+        llm_explanation=None,
+        horizon_months=None,
+    )
+
+    db.add(projection_record)
+    db.commit()
+    db.refresh(projection_record)
+
+    # 7) Respuesta al frontend incluyendo scenarioId
+    response = AnalysisResponse(
+        totals=totals,
+        scenarios=scenarios_dict,
+        savingsGoalEvaluation=savings_eval,
+        scenarioId=projection_record.id,
+    )
+
+    return response
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Ejecuta la creación de tablas al iniciar la aplicación."""
+    create_tables()
+    yield 
+
+app.router.lifespan_context = lifespan 
+
+
+@app.get("/by-rut/{rut}/projection-scenarios")
+def get_projection_history_by_rut(
+    rut: str,
+    limit: int = Query(20, ge=1, le=200),
+    before_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+
+    user_profile = (
+        db.query(UserProfile)
+        .filter(UserProfile.rut == rut)
+        .first()
+    )
+
+    if not user_profile:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No existe perfil para RUT {rut}",
+        )
+
+    q = (
+        db.query(ProjectionScenario)
+        .filter(ProjectionScenario.user_profile_id == user_profile.id)
+    )
+
+    if before_id is not None:
+        q = q.filter(ProjectionScenario.id < before_id)
+
+    rows = (
+        q.order_by(desc(ProjectionScenario.id))
+        .limit(limit + 1)
+        .all()
+    )
+
+    has_more = len(rows) > limit
+    items = rows[:limit]
+    next_cursor = items[-1].id if items else None
+
     return {
-        "totals": {
-            "totalIncome": total_income,
-            "totalExpenses": total_expenses,
-            "baseBalance": base_balance,
-            "baseSavings": base_savings,
-        },
-        "scenarios": {
-            "base": base_scenario,
-            "optimistic": optimistic_scenario,
-            "pessimistic": pessimistic_scenario,
-        },
-        "savingsGoalEvaluation": savings_eval,
+        "items": [
+            {
+                "id": ps.id,
+                "date": ps.created_at.isoformat(),
+                "scenario": normalize_scenario(ps, user_profile),
+                "monthlySavingsGoal": extract_monthly_goal(ps, user_profile),
+                "name": ps.name,
+                "description": ps.description,
+            }
+            for ps in items
+        ],
+        "has_more": has_more,
+        "next_cursor": next_cursor,
     }

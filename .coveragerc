@@ -1,0 +1,29 @@
+[run]
+# Mide solo el código de la app
+source = app
+
+# Excluir archivos de test del análisis
+omit =
+    */tests/*
+    */test_*.py
+    */*_test.py
+    */*test*
+    */*index_docs.py
+    */*__init__.py
+
+[report]
+# Líneas que no cuentan como "no cubiertas"
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:
+    if TYPE_CHECKING:
+    pass
+    raise NotImplementedError
+    except ImportError:
+    except ModuleNotFoundError
+
+# Mostrar líneas faltantes en consola
+show_missing = True
+
+# Precisión decimal
+precision = 1

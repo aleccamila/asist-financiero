@@ -12,7 +12,7 @@ import { ChevronLeft, ChevronRight, CheckCircle2, XCircle, Info } from 'lucide-r
 import { toast } from 'sonner@2.0.3';
 
 const TOTAL_STEPS = 7;
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
 // Tipos de respuesta del backend para el diagnóstico
 interface ScenarioPoint {
@@ -209,8 +209,9 @@ export function WizardForm({ onComplete, onBack }: WizardFormProps) {
     // Último paso: llamar al backend y generar diagnóstico
     try {
       setIsSubmitting(true);
-
-      const res = await fetch(`${API_BASE_URL}/analisis/diagnostico`, {
+      //const url = `${API_BASE_URL}/analisis/diagnostico`
+      const url = `${API_BASE_URL}/api/analisis/diagnostico`
+      const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(formData),

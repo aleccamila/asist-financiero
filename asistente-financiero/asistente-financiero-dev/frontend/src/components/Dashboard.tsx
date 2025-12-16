@@ -404,8 +404,8 @@ export function Dashboard({ data, onNavigate }: DashboardProps) {
             </Button>
           </CardContent>
         </Card>
-
-        {/* Navigation */}
+        
+        {/* Navigation */} 
         <div className="flex justify-center">
           <Button
             variant="outline"

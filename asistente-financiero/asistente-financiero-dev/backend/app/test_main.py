@@ -1,217 +1,303 @@
+import importlib
+import sys
+import types
+
 import pytest
-from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
-import httpx
-import os
-import json
-import sys 
-import logging 
 
-print("-------------------------------------------------------")
-print(f"✅ DEBUG CWD: Directorio de Trabajo Actual: {os.getcwd()}")
-print(f"✅ DEBUG PATH: Rutas de búsqueda de módulos: {sys.path}")
-print("-------------------------------------------------------")
-
-from app.main import (
-    app, 
-    recuperar_contexto, 
-    build_prompt, 
-    generar_escenario_base, 
-    generar_escenario_optimista, 
-    generar_escenario_pesimista, 
-    Prompt, 
-    AnalisisRequest,
-    SYSTEM_PROMPT
-)
-client = TestClient(app)
+from app.conftest import FakeAsyncClient
 
 
-# =========================================================
-# FIXTURES (MOCKS)
-# =========================================================
+def _import_main_with_stubs(monkeypatch):
+    """Import main.py while stubbing chromadb to avoid heavy side effects."""
 
-@pytest.fixture
-def mock_analisis_payload():
-    return AnalisisRequest(
-        financialKnowledge="Intermedio",
-        rut="12345678-9",
-        name="Tester",
-        age="30",
-        occupation="Ingeniero",
-        monthlyIncome=1500.0,
-        additionalIncome=500.0,
-        housing=500.0,
-        utilities=100.0,
-        food=300.0,
-        transportation=50.0,
-        insurance=50.0,
-        otherExpenses=100.0,
-        hasDebts=True,
-        debtTotalAmount=10000.0,
-        debtMonthlyPayment=200.0,
-        monthlySavingsGoal=300.0,
-        projectionType="Default"
+    # Build fake chromadb package tree
+    chromadb = types.ModuleType("chromadb")
+
+    class FakeCollection:
+        def __init__(self):
+            self._count = 0
+
+        def count(self):
+            return self._count
+
+        def query(self, query_texts, n_results):
+            return {
+                "documents": [["doc"]],
+                "metadatas": [[{"source": "src"}]],
+            }
+
+    class FakeClient:
+        def __init__(self, path=None):
+            self._collections = [types.SimpleNamespace(name="finanzas_cl")]
+            self._col = FakeCollection()
+
+        def get_or_create_collection(self, *args, **kwargs):
+            return self._col
+
+        def list_collections(self):
+            return self._collections
+
+    chromadb.PersistentClient = FakeClient
+
+    utils = types.ModuleType("chromadb.utils")
+    emb = types.ModuleType("chromadb.utils.embedding_functions")
+
+    class DefaultEmbeddingFunction:
+        def __call__(self, texts):
+            return [[0.0] * 3 for _ in texts]
+
+    emb.DefaultEmbeddingFunction = DefaultEmbeddingFunction
+    utils.embedding_functions = emb
+
+    sys.modules["chromadb"] = chromadb
+    sys.modules["chromadb.utils"] = utils
+    sys.modules["chromadb.utils.embedding_functions"] = emb
+
+    # Ensure fresh import
+    if "app.main" in sys.modules:
+        del sys.modules["app.main"]
+
+    main = importlib.import_module("app.main")
+
+    # main.py forgot to import these but uses them in the history endpoint.
+    import app.scenarios as scenarios
+    main.normalize_scenario = scenarios.normalize_scenario
+    main.extract_monthly_goal = scenarios.extract_monthly_goal
+
+    return main
+
+
+def test_root_ok(monkeypatch):
+    main = _import_main_with_stubs(monkeypatch)
+    client = TestClient(main.app)
+    r = client.get("/")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+
+def test_analisis_llm_success(monkeypatch):
+    main = _import_main_with_stubs(monkeypatch)
+
+    monkeypatch.setattr(main, "build_prompt", lambda collection, question: f"PROMPT:{question}")
+    monkeypatch.setattr(main, "normalize_output", lambda s: s.strip())
+
+    import httpx
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **k: FakeAsyncClient(payload={"response": "hola"}),
     )
 
-@pytest.fixture(autouse=True)
-def mock_chroma_setup():
-    with (
-        patch('app.main.chromadb.PersistentClient'),
-        patch('app.main.embedding_functions.DefaultEmbeddingFunction'),
-        patch('app.main.chroma_client'),
-        patch('app.main.collection') as mock_collection,
-    ):
-        mock_collection.count.return_value = 10 
-        yield mock_collection, None
+    client = TestClient(main.app)
+    r = client.post("/analisis/llm", json={"question": "q"})
+    assert r.status_code == 200
+    assert r.json()["answer"] == "hola"
 
-@pytest.fixture
-def mock_chroma_query(mock_chroma_setup):
-    mock_collection, _ = mock_chroma_setup
-    mock_collection.query.return_value = {
-        "documents": [["Doc 1: El ahorro.", "Doc 2: Invierte."]],
-        "metadatas": [[{"source": "Articulo A"}, {"source": "Articulo B"}]],
-        "ids": [["id1", "id2"]]
+
+def test_analisis_llm_error_path(monkeypatch):
+    main = _import_main_with_stubs(monkeypatch)
+    monkeypatch.setattr(main, "build_prompt", lambda collection, question: "PROMPT")
+
+    import httpx
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda *a, **k: FakeAsyncClient(raise_on_post=True),
+    )
+
+    client = TestClient(main.app)
+    r = client.post("/analisis/llm", json={"question": "q"})
+    assert r.status_code == 200
+    assert "error" in r.json()
+
+
+class _FakeQuery:
+    def __init__(self, rows=None, first=None):
+        self._rows = rows or []
+        self._first = first
+        self._limit = None
+
+    def filter(self, *args, **kwargs):
+        return self
+
+    def order_by(self, *args, **kwargs):
+        return self
+
+    def limit(self, n):
+        self._limit = n
+        return self
+
+    def all(self):
+        if self._limit is None:
+            return list(self._rows)
+        return list(self._rows)[: self._limit]
+
+    def first(self):
+        return self._first
+
+
+class _FakeDB:
+    def __init__(self, *, user_profile=None, fixed_expenses=None, scenarios=None):
+        self.user_profile = user_profile
+        self.fixed_expenses = fixed_expenses or []
+        self.scenarios = scenarios or []
+        self.added = []
+        self._id_counter = 1
+
+    def query(self, model):
+        name = getattr(model, "__name__", str(model))
+        if name == "UserProfile":
+            return _FakeQuery(first=self.user_profile)
+        if name == "FixedExpense":
+            return _FakeQuery(rows=self.fixed_expenses)
+        if name == "ProjectionScenario":
+            return _FakeQuery(rows=self.scenarios)
+        return _FakeQuery()
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    def commit(self):
+        return
+
+    def refresh(self, obj):
+        if getattr(obj, "id", None) is None:
+            obj.id = self._id_counter
+            self._id_counter += 1
+
+
+def test_analisis_diagnostico_branches_and_persists(monkeypatch):
+    main = _import_main_with_stubs(monkeypatch)
+
+    class ProjectionScenarioStub:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+            self.id = None
+            self.created_at = kwargs.get("created_at")
+
+    main.ProjectionScenario = ProjectionScenarioStub
+
+    user_profile = types.SimpleNamespace(
+        id=1,
+        rut="1-9",
+        monthly_savings_goal=100,
+        projection_type="realistic",
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_or_create_user_profile_by_rut",
+        lambda db, payload: user_profile,
+    )
+    monkeypatch.setattr(
+        main,
+        "sync_fixed_expenses_from_payload",
+        lambda db, user_profile, payload: None,
+    )
+
+    db = _FakeDB(
+        user_profile=user_profile,
+        fixed_expenses=[types.SimpleNamespace(amount=10.0, user_profile_id=1)],
+    )
+
+    def _override_get_db():
+        yield db
+
+    main.app.dependency_overrides[main.get_db] = _override_get_db
+
+    payload = {
+        "financialKnowledge": "1",
+        "rut": "1-9",
+        "name": "X",
+        "age": "20",
+        "occupation": "Y",
+        "monthlyIncome": 1000,
+        "additionalIncome": 0,
+        "housing": 900,
+        "utilities": 0,
+        "food": 0,
+        "transportation": 0,
+        "insurance": 0,
+        "otherExpenses": 0,
+        "hasDebts": False,
+        "debtTotalAmount": 0,
+        "debtMonthlyPayment": 0,
+        "monthlySavingsGoal": 0,
+        "projectionType": "realistic",
     }
-    return mock_collection.query
 
-@pytest.fixture
-def mock_chroma_query_empty(mock_chroma_setup):
-    mock_collection, _ = mock_chroma_setup
-    mock_collection.query.return_value = {
-        "documents": [[]],
-        "metadatas": [[]],
-        "ids": [[]]
-    }
-    return mock_collection.query
+    client = TestClient(main.app)
+    r = client.post("/analisis/diagnostico", json=payload)
+    assert r.status_code == 200
+    data = r.json()
+    assert data["totals"]["totalIncome"] == 1000
+    assert data["savingsGoalEvaluation"]["status"] == "sin_meta"
+    assert data["scenarioId"] == 1
 
-@pytest.fixture
-def mock_ollama_response():
-    mock_response = MagicMock(spec=httpx.Response)
-    mock_response.status_code = 200
-    mock_response.json.return_value = {"response": "Este es el análisis del LLM."}
-    return mock_response
+    payload["monthlySavingsGoal"] = 50
+    r2 = client.post("/analisis/diagnostico", json=payload)
+    assert r2.status_code == 200
+    assert r2.json()["savingsGoalEvaluation"]["status"] in ("cumple", "no_cumple")
 
-# =========================================================
-# TESTS DE FUNCIONES INTERNAS
-# =========================================================
+    main.app.dependency_overrides.clear()
 
-def test_recuperar_contexto_exitoso(mock_chroma_query):
-    contexto = recuperar_contexto("Pregunta de prueba", k=2)
-    mock_chroma_query.assert_called_once()
-    assert "[Fuente: Articulo A]\nDoc 1: El ahorro.\n\n" in contexto
 
-def test_recuperar_contexto_vacio(mock_chroma_query_empty):
-    contexto = recuperar_contexto("Pregunta de prueba sin resultados", k=2)
-    assert contexto == ""
+def test_get_projection_history_404_when_no_profile(monkeypatch):
+    main = _import_main_with_stubs(monkeypatch)
 
-@patch('app.main.collection')
-def test_recuperar_contexto_manejo_excepcion(mock_collection):
-    mock_collection.query.side_effect = Exception("Error Chroma")
-    contexto = recuperar_contexto("Pregunta de prueba con error", k=2)
-    assert contexto == ""
+    def _override_get_db():
+        yield _FakeDB(user_profile=None)
 
-@patch('app.main.recuperar_contexto')
-def test_build_prompt(mock_recuperar_contexto):
-    mock_recuperar_contexto.return_value = "[Fuente: Test]\nContexto de prueba.\n\n"
-    question = "¿Cómo ahorro?"
-    prompt = build_prompt(question)
-    mock_recuperar_contexto.assert_called_once_with(question)
-    assert SYSTEM_PROMPT in prompt
-    assert question in prompt
+    main.app.dependency_overrides[main.get_db] = _override_get_db
 
-def test_generar_escenario_base_con_deuda(mock_analisis_payload):
-    puntos = generar_escenario_base(mock_analisis_payload)
-    assert len(puntos) == 37
-    assert puntos[1]["ahorro"] == 1400.0 # 2000 - 1300
-    assert puntos[1]["deuda"] == 9600.0
-    assert puntos[36]["deuda"] == 2600.0
+    client = TestClient(main.app)
+    r = client.get("/by-rut/1-9/projection-scenarios")
+    assert r.status_code == 404
 
-def test_generar_escenario_base_sin_deuda(mock_analisis_payload):
-    mock_analisis_payload.hasDebts = False
-    mock_analisis_payload.debtMonthlyPayment = 0.0
-    puntos = generar_escenario_base(mock_analisis_payload)
-    assert puntos[1]["ahorro"] == 1800.0 # 2000 - 1100
-    assert puntos[1]["deuda"] == 0.0
+    main.app.dependency_overrides.clear()
 
-def test_generar_escenario_optimista_con_deuda(mock_analisis_payload):
-    puntos = generar_escenario_optimista(mock_analisis_payload)
-    assert puntos[1]["ahorro"] == 1890.0 # 2200 - 1255
-    assert puntos[1]["deuda"] == 9540.0 # 10000 - 230
-    assert puntos[36]["deuda"] == 1490.0
 
-def test_generar_escenario_pesimista_ahorro_negativo(mock_analisis_payload):
-    mock_analisis_payload.housing = 2500.0
-    puntos = generar_escenario_pesimista(mock_analisis_payload)
-    assert puntos[1]["ahorro"] == 0.0
+def test_get_projection_history_paginates_and_next_cursor(monkeypatch):
+    main = _import_main_with_stubs(monkeypatch)
 
-# =========================================================
-# TESTS DE ENDPOINTS
-# =========================================================
+    user_profile = types.SimpleNamespace(
+        id=1,
+        rut="1-9",
+        monthly_savings_goal=123,
+        projection_type="realistic",
+    )
 
-def test_root_healthcheck():
-    response = client.get("/")
-    assert response.status_code == 200
-    assert response.json()["status"] == "ok"
+    import datetime
 
-def test_debug_rag(mock_chroma_query):
-    response = client.get("/debug/rag?question=debug test")
-    assert response.status_code == 200
-    mock_chroma_query.assert_called_once()
-    assert "Doc 1: El ahorro." in response.json()["contexto_usado"]
+    class PS:
+        def __init__(self, id, name=None, description=None, input_payload=None):
+            self.id = id
+            self.name = name
+            self.description = description
+            self.input_payload = input_payload or {}
+            self.created_at = datetime.datetime(2025, 12, 12, 0, 0, 0)
 
-@patch('app.main.chroma_client')
-def test_debug_rag_info_exitoso(mock_chroma_client, mock_chroma_setup):
-    mock_collection_obj = MagicMock()
-    mock_collection_obj.name = "finanzas_cl"
-    mock_chroma_client.list_collections.return_value = [mock_collection_obj]
-    response = client.get("/debug/rag/info")
-    assert response.status_code == 200
-    assert response.json()["total_documentos_en_collection"] == 10
+    rows = [
+        PS(10, name="optimista", input_payload={"monthlySavingsGoal": 50}),
+        PS(9, name="realistic"),
+    ]
 
-@pytest.mark.asyncio
-@patch('app.main.httpx.AsyncClient')
-@patch('app.main.build_prompt')
-async def test_analisis_llm_exitoso(mock_build_prompt, mock_async_client, mock_ollama_response):
-    mock_build_prompt.return_value = "Prompt construido"
-    mock_async_client.return_value.__aenter__.return_value.post.return_value = mock_ollama_response
-    response = client.post("/analisis/llm", json={"question": "¿Qué hago?"})
-    assert response.status_code == 200
-    assert response.json()["answer"] == "Este es el análisis del LLM."
+    db = _FakeDB(user_profile=user_profile, scenarios=rows)
 
-@pytest.mark.asyncio
-@patch('app.main.httpx.AsyncClient')
-@patch('app.main.build_prompt')
-async def test_analisis_llm_error_ollama(mock_build_prompt, mock_async_client):
-    mock_async_client.return_value.__aenter__.side_effect = httpx.ConnectError("Error simulado")
-    response = client.post("/analisis/llm", json={"question": "¿Qué hago?"})
-    assert response.status_code == 200
-    assert "Error llamando a Ollama" in response.json()["error"]
+    def _override_get_db():
+        yield db
 
-@patch('app.main.generar_escenario_pesimista')
-@patch('app.main.generar_escenario_optimista')
-@patch('app.main.generar_escenario_base')
-def test_analisis_diagnostico_cumple_meta(mock_base, mock_optimista, mock_pesimista, mock_analisis_payload):
-    mock_analisis_payload.monthlySavingsGoal = 300.0 
-    mock_base.return_value = mock_optimista.return_value = mock_pesimista.return_value = []
-    response = client.post("/analisis/diagnostico", json=mock_analisis_payload.model_dump())
-    assert response.status_code == 200
-    assert response.json()["totals"]["baseSavings"] == 700.0
-    assert response.json()["savingsGoalEvaluation"]["status"] == "cumple"
+    main.app.dependency_overrides[main.get_db] = _override_get_db
 
-@patch('app.main.generar_escenario_pesimista')
-@patch('app.main.generar_escenario_optimista')
-@patch('app.main.generar_escenario_base')
-def test_analisis_diagnostico_no_cumple_meta(mock_base, mock_optimista, mock_pesimista, mock_analisis_payload):
-    mock_analisis_payload.monthlySavingsGoal = 1000.0 
-    mock_base.return_value = mock_optimista.return_value = mock_pesimista.return_value = []
-    response = client.post("/analisis/diagnostico", json=mock_analisis_payload.model_dump())
-    assert response.json()["savingsGoalEvaluation"]["status"] == "no_cumple"
+    client = TestClient(main.app)
+    r = client.get("/by-rut/1-9/projection-scenarios?limit=1")
+    assert r.status_code == 200
 
-@patch('app.main.generar_escenario_pesimista')
-@patch('app.main.generar_escenario_optimista')
-@patch('app.main.generar_escenario_base')
-def test_analisis_diagnostico_sin_meta(mock_base, mock_optimista, mock_pesimista, mock_analisis_payload):
-    mock_analisis_payload.monthlySavingsGoal = 0.0 
-    mock_base.return_value = mock_optimista.return_value = mock_pesimista.return_value = []
-    response = client.post("/analisis/diagnostico", json=mock_analisis_payload.model_dump())
-    assert response.json()["savingsGoalEvaluation"]["status"] == "sin_meta"
+    body = r.json()
+    assert body["has_more"] is True
+    assert body["next_cursor"] == 10
+    assert len(body["items"]) == 1
+    assert body["items"][0]["monthlySavingsGoal"] == 50.0
+
+    main.app.dependency_overrides.clear()

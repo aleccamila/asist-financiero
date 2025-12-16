@@ -1,35 +1,256 @@
-# app/models.py
-from pydantic import BaseModel
+from __future__ import annotations
 
-class WizardData(BaseModel):
-    # Perfil básico
-    financialKnowledge: str
-    rut: str
-    name: str
-    age: str
-    occupation: str
+from datetime import datetime
+from enum import Enum
+from typing import Any, List
 
-    # Ingresos
-    monthlyIncome: float
-    additionalIncome: float
+from sqlalchemy import (
+    Column,
+    Integer,
+    String,
+    Float,
+    DateTime,
+    Text,
+    ForeignKey,
+    create_engine,
+    JSON,
+    func,
+    Enum as SAEnum,
+)
+from sqlalchemy.orm import (
+    sessionmaker,
+    Mapped,
+    mapped_column,
+    relationship,
+)
+from sqlalchemy.orm import declarative_base
 
-    # Gastos
-    housing: float
-    utilities: float
-    food: float
-    transportation: float
-    insurance: float
-    otherExpenses: float
 
-    # Deudas
-    hasDebts: bool
-    debtTotalAmount: float
-    debtMonthlyPayment: float
+# ----------------------------------------------------------------------------------
+# DATABASE CONFIGURATION
+# ----------------------------------------------------------------------------------
 
-    # Meta de ahorro
-    monthlySavingsGoal: float
+DATABASE_URL = "mysql+pymysql://appuser:securepass@mariadb:3306/transactional"
 
-    # Tipo de proyección (puede que no lo uses aún, pero es bueno tenerlo)
-    projectionType: str
+engine = create_engine(DATABASE_URL)
+Base = declarative_base()
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-# El modelo de Pydantic asegura que los datos que llegan del frontend sean válidos.
+
+# ----------------------------------------------------------------------------------
+# DATABASE MODELS (SQLAlchemy ORM) - HU-004
+# ----------------------------------------------------------------------------------
+
+class UserProfile(Base):
+    """Contains the general and core financial information of the user."""
+    __tablename__ = "user_profile"
+
+    # Internal profile ID
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, index=True
+    )
+
+    # User identifier (for example, coming from your auth system)
+    user_id: Mapped[str] = mapped_column(
+        String(50), unique=True, index=True, nullable=False
+    )
+
+    # Basic data
+    name: Mapped[str] = mapped_column(
+        String(100), default="Usuario Anónimo"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.now
+    )
+
+    # Business fields
+    financial_knowledge: Mapped[str | None] = mapped_column(
+        String(50), nullable=True
+    )
+    rut: Mapped[str | None] = mapped_column(  # Chilean ID
+        String(20), nullable=True
+    )
+    age: Mapped[str | None] = mapped_column(
+        String(10), nullable=True
+    )
+    occupation: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+
+    monthly_income: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    additional_income: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+
+    has_debts: Mapped[bool | None] = mapped_column(
+        Integer, default=0  # MySQL bool -> TINYINT(1)
+    )
+    total_debt_amount: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    monthly_debt_payment: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+
+    monthly_savings_goal: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
+    projection_type: Mapped[str | None] = mapped_column(
+        String(50), nullable=True
+    )
+
+    # Fields you already had in snake_case
+    net_monthly_income: Mapped[float] = mapped_column(
+        Float, nullable=False
+    )
+    savings_rate_goal: Mapped[float] = mapped_column(
+        Float, default=0.0
+    )
+    financial_education_level: Mapped[int] = mapped_column(
+        Integer, default=1
+    )
+
+    projection_scenarios: Mapped[list["ProjectionScenario"]] = relationship(
+        "ProjectionScenario",
+        back_populates="user_profile",
+        cascade="all, delete-orphan",
+    )
+    fixed_expenses: Mapped[list["FixedExpense"]] = relationship(
+        "FixedExpense",
+        back_populates="user_profile",
+        cascade="all, delete-orphan",
+    )
+
+
+class ProjectionScenario(Base):
+    __tablename__ = "projection_scenarios"
+
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, index=True
+    )
+
+    # Relationship to the owner user profile
+    user_profile_id: Mapped[int] = mapped_column(
+        ForeignKey("user_profile.id"), nullable=False, index=True
+    )
+
+    # Scenario metadata
+    name: Mapped[str | None] = mapped_column(
+        String(150), nullable=True
+    )
+    description: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+
+    # Input payload received in /analisis/diagnostico
+    input_payload: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False
+    )
+
+    # Structured analysis / projection result
+    output_projection: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False
+    )
+
+    # Explanation or analysis generated by the LLM (if applicable)
+    llm_explanation: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
+
+    # Horizon in months (if you use it later)
+    horizon_months: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+
+    # Audit metadata
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    # Inverse relationship to UserProfile
+    user_profile: Mapped["UserProfile"] = relationship(
+        "UserProfile",
+        back_populates="projection_scenarios",
+    )
+
+
+# ----------------------------------------------------------------------------------
+# FIXED EXPENSES MODEL
+# ----------------------------------------------------------------------------------
+
+class FixedExpenseCategory(str, Enum):
+    # Enum VALUES stay in Spanish for the frontend
+    VIVIENDA = "vivienda"
+    SERVICIOS_BASICOS = "servicios_basicos"
+    ALIMENTACION = "alimentacion"
+    TRANSPORTE = "transporte"
+    SEGUROS = "seguros"
+    OTROS = "otros"
+
+
+class FixedExpense(Base):
+    __tablename__ = "fixed_expenses"
+
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, index=True
+    )
+
+    user_profile_id: Mapped[int] = mapped_column(
+        ForeignKey("user_profile.id"),
+        nullable=False,
+        index=True,
+    )
+
+    category: Mapped[FixedExpenseCategory] = mapped_column(
+        SAEnum(FixedExpenseCategory, name="fixed_expense_category"),
+        nullable=False,
+    )
+
+    amount: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+    )
+
+    description: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    user_profile: Mapped["UserProfile"] = relationship(
+        "UserProfile",
+        back_populates="fixed_expenses",
+    )
+
+
+# ----------------------------------------------------------------------------------
+# UTILITY FUNCTIONS
+# ----------------------------------------------------------------------------------
+
+def create_tables():
+    """Create ALL tables defined in Base.metadata."""
+    Base.metadata.create_all(bind=engine)
+
+
+def get_db():
+    """FastAPI dependency to get the DB session."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
