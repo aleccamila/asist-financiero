@@ -39,7 +39,7 @@ collection = chroma_client.get_or_create_collection(
 # Inicialización de FastAPI
 app = FastAPI(
     title="Asistente Financiero LLM - Backend Inicial",
-    description="API para la recopilación y organización de datos financieros (HU-001)."
+    description="API para la recopilación y organización de datos financieros."
 )
 
 # Permitir conexión desde frontend o pruebas locales
