@@ -39,7 +39,7 @@ collection = chroma_client.get_or_create_collection(
 # Inicialización de FastAPI
 app = FastAPI(
     title="Asistente Financiero LLM - Backend Inicial",
-    description="/api para la recopilación y organización de datos financieros (HU-001)."
+    description="API para la recopilación y organización de datos financieros (HU-001)."
 )
 
 # Permitir conexión desde frontend o pruebas locales
@@ -73,7 +73,6 @@ async def analisis_llm(body: Prompt):
             answer = normalize_output(answer)
     except Exception as e:
         return {"error": f"Error llamando a Ollama: {str(e)}"}
-    print(f"Respuesta de Ollama: {answer}")
     return {"answer": answer}
 
 
@@ -96,7 +95,7 @@ def reset_chromadb():
             detail=f"Error reseteando ChromaDB: {str(e)}"
         )
 
-@app.get("/api/")
+@app.get("/")
 def root():
     return {"status": "ok", "msg": "Asistente financiero funcionando."}
 
