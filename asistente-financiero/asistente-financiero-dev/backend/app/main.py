@@ -39,7 +39,7 @@ collection = chroma_client.get_or_create_collection(
 # Inicialización de FastAPI
 app = FastAPI(
     title="Asistente Financiero LLM - Backend Inicial",
-    description="API para la recopilación y organización de datos financieros (HU-001)."
+    description="/api para la recopilación y organización de datos financieros (HU-001)."
 )
 
 # Permitir conexión desde frontend o pruebas locales
@@ -64,7 +64,6 @@ async def analisis_llm(body: Prompt):
         "prompt": prompt,
         "stream": False
     }
-    print(payload)
 
     try:
         async with httpx.AsyncClient(timeout=60) as client:
@@ -74,11 +73,11 @@ async def analisis_llm(body: Prompt):
             answer = normalize_output(answer)
     except Exception as e:
         return {"error": f"Error llamando a Ollama: {str(e)}"}
-
+    print(f"Respuesta de Ollama: {answer}")
     return {"answer": answer}
 
 
-@app.delete("/admin/chromadb/reset")
+@app.delete("/api/admin/chromadb/reset")
 def reset_chromadb():
     chroma_path = CHROMA_PATH
 
@@ -97,16 +96,16 @@ def reset_chromadb():
             detail=f"Error reseteando ChromaDB: {str(e)}"
         )
 
-@app.get("/")
+@app.get("/api/")
 def root():
     return {"status": "ok", "msg": "Asistente financiero funcionando."}
 
-@app.get("/debug/rag")
+@app.get("/api/debug/rag")
 def debug_rag(question: str):
     contexto = recuperar_contexto(collection, question)
     return {"contexto_usado": contexto}
 
-@app.get("/debug/rag/info")
+@app.get("/api/debug/rag/info")
 def debug_rag_info():
     try:
         total = collection.count()
@@ -120,7 +119,7 @@ def debug_rag_info():
         return {"error": str(e), "chroma_path": CHROMA_PATH}
     
 
-@app.post("/analisis/diagnostico", response_model=AnalysisResponse)
+@app.post("/api/analisis/diagnostico", response_model=AnalysisResponse)
 def analysis_diagnostic(
     payload: AnalysisRequest,
     db: Session = Depends(get_db),
@@ -237,7 +236,7 @@ async def lifespan(app: FastAPI):
 app.router.lifespan_context = lifespan 
 
 
-@app.get("/by-rut/{rut}/projection-scenarios")
+@app.get("/api/by-rut/{rut}/projection-scenarios")
 def get_projection_history_by_rut(
     rut: str,
     limit: int = Query(20, ge=1, le=200),
